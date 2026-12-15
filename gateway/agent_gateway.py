@@ -59,7 +59,16 @@ LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "600"))
 TOOL_TIMEOUT_SECONDS = int(os.environ.get("TOOL_TIMEOUT_SECONDS", "700"))
 TOOL_CACHE_SECONDS = float(os.environ.get("TOOL_CACHE_SECONDS", "30"))
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+def _parse_csv(value):
+    return tuple(item.strip() for item in (value or "").split(",") if item.strip())
+
+
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "qwen-14b")
+MODEL_ALIASES = _parse_csv(os.environ.get("MODEL_ALIASES", "local-llm"))
+LEGACY_MODEL_ALIASES = _parse_csv(
+    os.environ.get("LEGACY_MODEL_ALIASES", "qwen3.8-flash-next-iq3_s,qwen4-35b-a3b-balanced")
+)
+ALIAS_RELAY_PATHS = {"/v1/completions", "/v1/responses"}
 MODEL_LIST_FALLBACK = os.environ.get("MODEL_LIST_FALLBACK", "true").lower() not in {"0", "false", "no"}
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -286,13 +295,60 @@ def normalize_messages(messages):
     return conversation
 
 
+def resolve_model(model_name):
+    if not model_name:
+        return DEFAULT_MODEL
+    if model_name in MODEL_ALIASES or model_name in LEGACY_MODEL_ALIASES:
+        return DEFAULT_MODEL
+    return model_name
+
+
+def augment_models_payload(payload, include_aliases):
+    if not include_aliases or not MODEL_ALIASES or not isinstance(payload, dict):
+        return payload
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return payload
+    existing = {item.get("id") for item in data if isinstance(item, dict)}
+    extras = []
+    for alias in MODEL_ALIASES:
+        if alias not in existing:
+            extras.append({
+                "id": alias,
+                "object": "model",
+                "created": 0,
+                "owned_by": "local-llm-agent-gateway",
+            })
+            existing.add(alias)
+    if not extras:
+        return payload
+    return dict(payload, data=list(data) + extras)
+
+
+def rewrite_relay_model(path, body):
+    if path not in ALIAS_RELAY_PATHS or not body:
+        return body
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(payload, dict):
+        return body
+    current = payload.get("model")
+    resolved = resolve_model(current)
+    if resolved == current:
+        return body
+    payload["model"] = resolved
+    return encode_json(payload)
+
+
 def build_upstream_payload(payload, messages, listener, gateway_tools, limit_reached, stream):
     up = dict(payload)
     up["messages"] = normalize_messages(messages)
     up["stream"] = stream
     for key, value in listener["defaults"].items():
         up.setdefault(key, value)
-    up.setdefault("model", DEFAULT_MODEL)
+    up["model"] = resolve_model(up.get("model"))
     client_tools = list(payload.get("tools") or [])
     if gateway_tools:
         declared = {(t.get("function") or {}).get("name") for t in client_tools}
@@ -654,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._models()
             if self.command == "POST" and path == "/v1/chat/completions":
                 return self._chat(body)
-            self._relay(body)
+            self._relay(body, path)
         except ClientGone:
             self.close_connection = True
         except Exception as exc:  # never leave the caller hanging on a bug
@@ -688,6 +744,7 @@ class Handler(BaseHTTPRequestHandler):
     def _models(self):
         sink = Sink(self)
         headers = upstream_headers(self, self.listener)
+        include_aliases = bool(self.listener.get("expose_aliases"))
         try:
             conn, resp = open_upstream("GET", UPSTREAM_PREFIX + "/models", None, headers,
                                        HTTP_TIMEOUT_SECONDS, self.connection)
@@ -697,19 +754,27 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             if status == 200:
+                if include_aliases:
+                    try:
+                        payload = json.loads(raw)
+                    except ValueError:
+                        return sink.json(200, raw, content_type)
+                    return sink.json(200, augment_models_payload(payload, True))
                 return sink.json(200, raw, content_type)
             error = "upstream returned HTTP {}".format(status)
         except UpstreamError as exc:
             error = str(exc)
         if MODEL_LIST_FALLBACK:
-            payload = fallback_models_response()
+            payload = augment_models_payload(fallback_models_response(), include_aliases)
             payload["agent_gateway_warning"] = error
             return sink.json(200, payload)
         sink.json(502, {"error": error})
 
-    def _relay(self, body):
+    def _relay(self, body, path=None):
         """Pass any other request to the scheduler unchanged and stream the answer back."""
         sink = Sink(self)
+        if self.command == "POST":
+            body = rewrite_relay_model(path, body)
         headers = upstream_headers(self, self.listener)
         try:
             conn, resp = open_upstream(self.command, UPSTREAM_ROOT_PREFIX + self.path, body or None, headers,
@@ -736,13 +801,20 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
 
-def make_listener(name, priority, caller, defaults):
-    return {"name": name, "priority": priority, "caller": caller, "defaults": defaults}
+def make_listener(name, priority, caller, defaults, expose_aliases=False):
+    return {
+        "name": name,
+        "priority": priority,
+        "caller": caller,
+        "defaults": defaults,
+        "expose_aliases": expose_aliases,
+    }
 
 
-API_LISTENER = make_listener("api", None, None, {})
+API_LISTENER = make_listener("api", None, None, {}, expose_aliases=True)
 INTERNAL_LISTENER = make_listener("internal", LLM_PRIORITY, LLM_CALLER,
-                                  {"chat_template_kwargs": {"enable_thinking": False}})
+                                  {"chat_template_kwargs": {"enable_thinking": False}},
+                                  expose_aliases=False)
 
 
 class Server(ThreadingHTTPServer):

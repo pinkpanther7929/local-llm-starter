@@ -473,6 +473,51 @@ class InternalListenerTests(GatewayCase):
         self.assertEqual(sent["headers"]["X-Caller"], gw.LLM_CALLER)
         self.assertEqual(sent["json"]["chat_template_kwargs"], {"enable_thinking": False})
 
+    def test_internal_models_hides_public_aliases(self):
+        status, raw = self.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        ids = [item["id"] for item in json.loads(raw)["data"]]
+        self.assertEqual(ids, ["m"])
+
+
+class ModelAliasTests(GatewayCase):
+    def test_api_models_exposes_public_alias_only(self):
+        status, raw = self.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        ids = [item["id"] for item in json.loads(raw)["data"]]
+        self.assertEqual(ids, ["m", "local-llm"])
+
+    def test_api_models_fallback_includes_public_alias(self):
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        status, raw = self.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        ids = [item["id"] for item in json.loads(raw)["data"]]
+        self.assertEqual(ids, [gw.DEFAULT_MODEL, "local-llm"])
+
+    def test_chat_rewrites_public_and_legacy_aliases_to_default_model(self):
+        for requested in ("local-llm", "qwen3.8-flash-next-iq3_s", "qwen4-35b-a3b-balanced"):
+            self.upstream.script.append({"json": completion("ok")})
+            status, _ = self.chat({"model": requested, "messages": [{"role": "user", "content": "x"}]})
+            self.assertEqual(status, 200)
+        sent_models = [req["json"]["model"] for req in self.chat_upstream()]
+        self.assertEqual(sent_models, [gw.DEFAULT_MODEL, gw.DEFAULT_MODEL, gw.DEFAULT_MODEL])
+
+    def test_chat_preserves_unknown_model_name(self):
+        self.upstream.script.append({"json": completion("ok")})
+        status, _ = self.chat({"model": "custom-other-model", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.chat_upstream()[0]["json"]["model"], "custom-other-model")
+
+    def test_relay_rewrites_completions_and_responses_only(self):
+        self.request("POST", "/v1/completions", {"model": "local-llm", "prompt": "hi"})
+        self.request("POST", "/v1/responses", {"model": "qwen3.8-flash-next-iq3_s", "input": "hi"})
+        self.request("POST", "/v1/embeddings", {"model": "local-llm", "input": "hi"})
+        by_path = {req["path"]: req["json"]["model"] for req in self.upstream.requests}
+        self.assertEqual(by_path["/v1/completions"], gw.DEFAULT_MODEL)
+        self.assertEqual(by_path["/v1/responses"], gw.DEFAULT_MODEL)
+        self.assertEqual(by_path["/v1/embeddings"], "local-llm")
+
 
 class ClientGoneTests(unittest.TestCase):
     def test_closed_peer_is_detected(self):
